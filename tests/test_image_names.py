@@ -97,6 +97,28 @@ class TestNameByContent:
         (new,) = images
         assert f'src="{new}"' in md and f'src="{longer}"' in md
 
+    def test_crops_not_referenced_by_the_page_are_dropped(self):
+        """Nested image boxes: Paddle crops the inner ones, the page keeps the outer."""
+        outer = "imgs/img_in_image_box_207_288_1025_612.jpg"
+        inner_1 = "imgs/img_in_image_box_218_287_452_611.jpg"
+        inner_2 = "imgs/img_in_image_box_765_288_1012_607.jpg"
+        md, images = name_by_content(
+            _div(outer, ""),
+            {
+                outer: _image((200, 30, 30)),
+                inner_1: _image((30, 200, 30)),
+                inner_2: _image((30, 30, 200)),
+            },
+        )
+        (new,) = images
+        assert re.findall(r'src="([^"]+)"', md) == [new]
+
+    def test_a_page_without_reference_keeps_no_crop(self):
+        md, images = name_by_content(
+            "# Text only", {"imgs/img_in_image_box_1_2_3_4.jpg": _image((1, 2, 3))}
+        )
+        assert md == "# Text only" and images == {}
+
     def test_pages_no_longer_collide_and_duplicates_collapse(self):
         """Same box on two pages, different pictures; same picture at two boxes."""
         box_a = "imgs/img_in_image_box_10_10_110_90.jpg"

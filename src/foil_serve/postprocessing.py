@@ -58,12 +58,19 @@ def name_by_content(
     make identical crops collapse into one image (white margins are trimmed first,
     see `trim_background`). References are rewritten in their quoted form, so a name
     that merely contains another one is left alone.
+
+    Only the crops the page's Markdown references are kept. Paddle crops every image
+    box it detects, but when boxes are nested (a figure made of several pictures) the
+    page keeps the enclosing block only: the inner crops are parts of a returned
+    image, referenced nowhere.
     """
     encoded: dict[str, EncodedImage] = {}
-    for old_name, img in images.items():
+    for paddle_name, img in images.items():
+        if f'"{paddle_name}"' not in md:
+            continue
         image = EncodedImage.from_pil(trim_background(img))
         encoded[image.name] = image
-        md = md.replace(f'"{old_name}"', f'"{image.name}"')
+        md = md.replace(f'"{paddle_name}"', f'"{image.name}"')
     return md, encoded
 
 
