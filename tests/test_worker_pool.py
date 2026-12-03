@@ -265,6 +265,41 @@ def test_failed_smoke_check_aborts_start():
     _run(scenario())
 
 
+def test_workers_after_the_first_start_together():
+    async def scenario():
+        # 4 workers x 1 s of init: first alone, then 3 at once → ~2 s, not ~4 s
+        pool = WorkerPool(4, h.init_slow, (1.0,), name="test")
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        await pool.start(smoke=(h.pid_after, (), lambda _: None))
+        elapsed = loop.time() - t0
+        try:
+            assert elapsed < 3.5, f"start took {elapsed:.1f}s: not parallel"
+            pids = await asyncio.gather(
+                *(pool.submit(h.pid_after, 0.3) for _ in range(4))
+            )
+            assert len(set(pids)) == 4
+        finally:
+            pool.shutdown()
+
+    _run(scenario())
+
+
+def test_failed_smoke_check_kills_workers_still_starting():
+    async def scenario():
+        def check(_):
+            raise RuntimeError("bad output")
+
+        # the smoke test fails while workers 1-2 are still in their 1.5 s init
+        pool = WorkerPool(3, h.init_slow, (1.5,), name="test")
+        with pytest.raises(RuntimeError, match="bad output"):
+            await pool.start(smoke=(h.pid_after, (), check))
+        await asyncio.sleep(0.5)
+
+    _run(scenario())
+    assert not _spawned_children()
+
+
 def test_submit_before_start_raises():
     async def scenario():
         pool = WorkerPool(1, h.init_ok, name="test")

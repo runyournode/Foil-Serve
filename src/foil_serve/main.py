@@ -118,8 +118,9 @@ async def lifespan(_app: FastAPI):
     _app.state.libreoffice_pool = libreoffice_pool
 
     # ── PaddleOCR pipeline workers ────────────────────────────────────────────
-    # Workers start one by one; the first one runs the connection test once (OCR +
-    # image extraction on test_pipeline.jpeg: model weights + PaddleOCR-VL vLLM).
+    # The first worker starts alone, then runs the connection test once (OCR + image
+    # extraction on test_pipeline.jpeg: model weights + PaddleOCR-VL vLLM) while all
+    # the others start at once.
     config_path = (Path(__file__).parent / "config" / "pipeline_config.yaml").as_posix()
     pipeline_wrapper = PaddlePipelineWrapper(config_path)
     _app.state.pipeline_wrapper = pipeline_wrapper

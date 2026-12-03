@@ -25,8 +25,12 @@ Design
 - A task cancelled on the caller side keeps its slot until the worker answers:
   the slot cannot be handed to another task while a reply is still in flight.
 
-Workers are started one after the other, never concurrently, so the GPU memory
-peaks of model loading never stack up.
+Start: the first worker alone (a broken environment fails once, not N times), then
+the smoke test on it while every other worker starts at once. Measured on PaddleOCR-VL
+(RTX 3070, 1 / 3 / 6 workers started together): starting has no memory peak — RAM
+VmHWM = steady RSS (~1.3 GB per worker), VRAM peak = steady + 6 % (~0.35 GB per
+worker, below what the first inference then takes) — and 6 workers were all ready in
+15 s instead of ~60 s one after the other. Respawns are not serialized either.
 """
 
 import asyncio
@@ -163,9 +167,6 @@ class WorkerPool:
         self._ctx = multiprocessing.get_context("spawn")
         self._slots = [_Slot(i) for i in range(size)]
         self._idle: asyncio.Queue[_Slot] | None = None
-        # Model loading is serialized: the GPU memory peaks of two starting
-        # workers must never stack up.
-        self._spawn_lock: asyncio.Lock | None = None
         self._reloading = 0
         self._waiting = (
             0  # callers blocked in acquire(): try_acquire() never jumps them
@@ -183,34 +184,56 @@ class WorkerPool:
         self,
         smoke: tuple[Callable[..., Any], tuple, Callable[[Any], None]] | None = None,
     ) -> None:
-        """Start every worker, one after the other.
+        """Start every worker: the first one alone, then all the others at once.
 
-        `smoke = (fn, args, check)`: run `fn(*args)` once, on the first worker, before
-        anything is served; `check(result)` raises to abort the start. It checks the
-        environment (model weights, remote services), which every worker shares: the
-        other workers and the respawned ones are not tested again.
+        The first worker starts alone, so that an environment every worker shares
+        (model weights, configuration, GPU) fails once rather than N times. The others
+        then start together, while `smoke` runs on the first one; any failure kills
+        every worker and aborts the start. Nothing is served before all are ready.
+
+        `smoke = (fn, args, check)`: run `fn(*args)` once, on the first worker;
+        `check(result)` raises to abort the start. It checks the environment (model
+        weights, remote services), which every worker shares: the other workers and
+        the respawned ones are not tested again.
         """
         self._idle = asyncio.Queue()
-        self._spawn_lock = asyncio.Lock()
+        t0 = time.perf_counter()
+        first, others = self._slots[0], self._slots[1:]
         try:
-            for slot in self._slots:
-                await self._run_blocking(self._spawn, slot)
-                if smoke is not None and slot.index == 0:
-                    fn, args, check = smoke
-                    status, payload, slot.rss_mb = await self._run_blocking(
-                        self._call, slot, fn, args, self.task_timeout_s
-                    )
-                    if status == _ERR:
-                        raise payload
-                    check(payload)
-                    logger.info(
-                        f"[{self.name} {slot.index}: pid={slot.pid}] smoke test passed "
-                        f"(rss={slot.rss_mb:.0f} MB)"
-                    )
-                self._idle.put_nowait(slot)
+            await self._run_blocking(self._spawn, first)
+            jobs = [self._run_blocking(self._spawn, slot) for slot in others]
+            if smoke is not None:
+                jobs.append(self._smoke_test(first, *smoke))
+            # gather() (not a TaskGroup): the first error is raised as is, and those of
+            # the starts still running are retrieved once shutdown() killed them.
+            await asyncio.gather(*jobs)
         except BaseException:
             self.shutdown(wait=False)
             raise
+        for slot in self._slots:
+            self._idle.put_nowait(slot)
+        logger.info(
+            f"[{self.name}] {self.size} worker(s) ready in "
+            f"{time.perf_counter() - t0:.1f}s"
+        )
+
+    async def _smoke_test(
+        self,
+        slot: _Slot,
+        fn: Callable[..., Any],
+        args: tuple,
+        check: Callable[[Any], None],
+    ) -> None:
+        status, payload, slot.rss_mb = await self._run_blocking(
+            self._call, slot, fn, args, self.task_timeout_s
+        )
+        if status == _ERR:
+            raise payload
+        check(payload)
+        logger.info(
+            f"[{self.name} {slot.index}: pid={slot.pid}] smoke test passed "
+            f"(rss={slot.rss_mb:.0f} MB)"
+        )
 
     def shutdown(self, wait: bool = True) -> None:
         """Stop every worker.
@@ -338,11 +361,9 @@ class WorkerPool:
         delay = 2.0
         try:
             await self._run_blocking(self._stop_process, slot)
-            assert self._spawn_lock is not None
             while not self._closed:
                 try:
-                    async with self._spawn_lock:
-                        await self._run_blocking(self._spawn, slot)
+                    await self._run_blocking(self._spawn, slot)
                     break
                 except Exception as e:
                     logger.error(

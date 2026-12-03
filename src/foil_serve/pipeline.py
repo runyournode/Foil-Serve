@@ -340,8 +340,9 @@ class PaddlePipelineWrapper:
         )
 
     async def start(self, smoke_image: str) -> None:
-        """Start the workers one by one; the first one must read `smoke_image` correctly
-        (checked once: model weights present, PaddleOCR-VL vLLM reachable)."""
+        """Start the first worker alone, then all the others at once while the first
+        one reads `smoke_image` (checked once: model weights present, PaddleOCR-VL
+        vLLM reachable)."""
         if not self._log_listener_started:
             self._log_listener.start()
             self._log_listener_started = True
